@@ -49,6 +49,30 @@ impl App {
     }
 }
 
+/// 一份导航位置及其来源服务器的编码和唤醒标识。
+struct Located {
+    /// 服务器报告的位置。
+    location: winc_lsp::Location,
+    /// 该服务器协商的位置编码。
+    encoding: winc_lsp::PositionEncoding,
+    /// 服务器此次运行的唤醒标识。
+    wake: u64,
+}
+
+/// 去重时使用的统一位置：能换算时用文档字符偏移，否则保留协议列和编码。
+#[derive(Hash, PartialEq, Eq)]
+enum LocationKey {
+    /// 已换算到目标文档的字符偏移。
+    Offset { path: PathBuf, offset: usize },
+    /// 无法读取目标文本时退回协议位置，并带上编码以免误并。
+    Protocol {
+        uri: String,
+        line: usize,
+        character: usize,
+        encoding: u8,
+    },
+}
+
 /// 协议导航的目的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Goal {
@@ -165,66 +189,125 @@ impl App {
         use winc_lsp::{InteractiveRequest, InteractiveResponse, Request, Response};
 
         self.lsp.previews = None;
-        let mut locations = match result {
-            Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) => {
-                if let Some(item) = items.into_iter().next()
-                    && let Some(id) = self.editor.active().map(|doc| doc.id)
-                {
-                    let display = if item.name.is_empty() {
-                        name.clone()
-                    } else {
-                        item.name.clone()
-                    };
-                    if self.request_lsp_to(
-                        id,
-                        key,
-                        features::Feature::Navigate {
-                            goal,
-                            name: display,
-                        },
-                        move |_, caps| {
-                            caps.interactive.type_hierarchy.then(|| {
-                                Request::Interactive(InteractiveRequest::TypeHierarchySupertypes(
-                                    item.clone(),
-                                ))
-                            })
-                        },
-                    ) {
-                        return;
-                    }
+        if let Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) = result {
+            if let Some(item) = items.into_iter().next()
+                && let Some(id) = self.editor.active().map(|doc| doc.id)
+            {
+                let display = if item.name.is_empty() {
+                    name.clone()
+                } else {
+                    item.name.clone()
+                };
+                if self.request_lsp_to(
+                    id,
+                    key,
+                    features::Feature::Navigate {
+                        goal,
+                        name: display,
+                    },
+                    move |_, caps| {
+                        caps.interactive.type_hierarchy.then(|| {
+                            Request::Interactive(InteractiveRequest::TypeHierarchySupertypes(
+                                item.clone(),
+                            ))
+                        })
+                    },
+                ) {
+                    return;
                 }
-                Vec::new()
             }
-            Ok(
-                Response::Definition(locations)
-                | Response::Navigation(locations)
-                | Response::References(locations)
-                | Response::Interactive(InteractiveResponse::Locations(locations)),
-            ) => locations,
-            _ => Vec::new(),
-        };
-        // 服务器可能重复报告同一位置，列表中只保留首次出现的一项。
-        let mut seen = std::collections::HashSet::with_capacity(locations.len());
-        locations.retain(|location| {
-            let start = location.selection.start;
-            seen.insert((location.uri.clone(), start.line, start.character))
-        });
-        if goal == Goal::Symbol(NavigationKind::Supertypes)
-            && self.lsp_points_at_caret(&locations, encoding)
-        {
-            locations.clear();
+            self.finish_lsp_navigation(goal, name, Vec::new());
+            return;
         }
-        if goal == Goal::Definition && self.lsp_points_at_caret(&locations, encoding) {
+        let locations = locations_of(result);
+        let located = locations
+            .into_iter()
+            .map(|location| Located {
+                location,
+                encoding,
+                wake,
+            })
+            .collect();
+        self.finish_lsp_navigation(goal, name, located);
+    }
+
+    /// 合并各服务器的导航应答。父类型的准备结果按服务器分别发出第二步，位置结果换算后去重。
+    pub(super) fn lsp_navigation_parts(
+        &mut self,
+        goal: Goal,
+        name: String,
+        parts: Vec<features::Part>,
+    ) {
+        use winc_lsp::{InteractiveResponse, Response};
+
+        self.lsp.previews = None;
+        if goal == Goal::Symbol(NavigationKind::Supertypes)
+            && parts.iter().any(|part| {
+                matches!(
+                    &part.result,
+                    Ok(Response::Interactive(
+                        InteractiveResponse::TypeHierarchyItems(_)
+                    ))
+                )
+            })
+        {
+            let mut prepared = Vec::new();
+            let mut display = name.clone();
+            for part in parts {
+                let Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) =
+                    part.result
+                else {
+                    continue;
+                };
+                let Some(item) = items.into_iter().next() else {
+                    continue;
+                };
+                if display == name && !item.name.is_empty() {
+                    display = item.name.clone();
+                }
+                prepared.push((part.key, item));
+            }
+            if !prepared.is_empty()
+                && let Some(id) = self.editor.active().map(|doc| doc.id)
+                && self.request_lsp_supertypes(id, goal, display, prepared)
+            {
+                return;
+            }
+            self.finish_lsp_navigation(goal, name, Vec::new());
+            return;
+        }
+        let mut located = Vec::new();
+        for part in parts {
+            for location in locations_of(part.result) {
+                located.push(Located {
+                    location,
+                    encoding: part.encoding,
+                    wake: part.wake,
+                });
+            }
+        }
+        self.finish_lsp_navigation(goal, name, located);
+    }
+
+    /// 把已经收齐的位置去重后跳转、列出或回退。
+    fn finish_lsp_navigation(&mut self, goal: Goal, name: String, mut located: Vec<Located>) {
+        self.dedup_located(&mut located);
+        if goal == Goal::Symbol(NavigationKind::Supertypes) && self.lsp_located_at_caret(&located) {
+            located.clear();
+        }
+        if goal == Goal::Definition && self.lsp_located_at_caret(&located) {
             if !self.lsp_request_places(Goal::Usages) {
                 self.text_definition();
             }
             return;
         }
-        let source = self.lsp_source(wake);
-        let had_locations = !locations.is_empty();
-        let mut items: Vec<_> = locations
+        let had_locations = !located.is_empty();
+        let mut items: Vec<_> = located
             .into_iter()
-            .filter_map(|location| self.lsp_place(location, source.clone(), encoding, &name))
+            .filter_map(|item| {
+                let source = self.lsp_source(item.wake);
+                self.lsp_place(item.location, source, item.encoding, &name)
+            })
             .collect();
         // 查找引用/用法遵循工作区的 `files.exclude`；跳转定义/声明等保留，避免无法跳进外部或生成代码。
         if matches!(goal, Goal::References | Goal::Usages) {
@@ -346,27 +429,60 @@ impl App {
         }
     }
 
-    /// `locations` 是否都指向光标所在的名字，即光标原本就在定义上。
-    fn lsp_points_at_caret(
-        &self,
-        locations: &[winc_lsp::Location],
-        encoding: winc_lsp::PositionEncoding,
-    ) -> bool {
+    /// 各位置是否都指向光标所在的名字，即光标原本就在定义上。按各位置自己的编码换算。
+    fn lsp_located_at_caret(&self, located: &[Located]) -> bool {
         let Some(doc) = self.editor.active() else {
             return false;
         };
         let (Some(path), Some(rope)) = (doc.path.as_deref(), doc.text().rope()) else {
             return false;
         };
-        let Some(caret) = encoding.position(rope, doc.selection.head) else {
-            return false;
-        };
-        !locations.is_empty()
-            && locations.iter().all(|location| {
-                let range = location.selection;
-                self.lsp_uri_path(&location.uri).as_deref() == Some(path)
+        !located.is_empty()
+            && located.iter().all(|item| {
+                let Some(caret) = item.encoding.position(rope, doc.selection.head) else {
+                    return false;
+                };
+                let range = item.location.selection;
+                self.lsp_uri_path(&item.location.uri).as_deref() == Some(path)
                     && (range.start..=range.end).contains(&caret)
             })
+    }
+
+    /// 按服务器顺序去掉指向同一文档位置的重复项。
+    fn dedup_located(&self, located: &mut Vec<Located>) {
+        let mut seen = std::collections::HashSet::with_capacity(located.len());
+        located.retain(|item| seen.insert(self.located_key(item)));
+    }
+
+    /// 把位置换算成统一的文档位置；读不到目标文本时保留协议写法。
+    fn located_key(&self, item: &Located) -> LocationKey {
+        if let Some(path) = self.lsp_uri_path(&item.location.uri)
+            && let Some(offset) = self.location_offset(&path, item)
+        {
+            return LocationKey::Offset { path, offset };
+        }
+        let start = item.location.selection.start;
+        LocationKey::Protocol {
+            uri: item.location.uri.clone(),
+            line: start.line,
+            character: start.character,
+            encoding: encoding_tag(item.encoding),
+        }
+    }
+
+    /// 返回位置选区起点在 `path` 中的字符偏移。
+    fn location_offset(&self, path: &Path, item: &Located) -> Option<usize> {
+        if let Some(rope) = self
+            .editor
+            .documents
+            .iter()
+            .find(|doc| !doc.is_pending() && doc.path.as_deref() == Some(path))
+            .and_then(|doc| doc.text().rope())
+        {
+            return item.encoding.offset(rope, item.location.selection.start);
+        }
+        let text = read_text(path)?;
+        item.encoding.offset(&text, item.location.selection.start)
     }
 
     /// 为已读入的文档取行预览。尚未读入的文档先以名字作预览，列出前由 [`read_previews`] 补上。
@@ -491,6 +607,32 @@ impl App {
         } else {
             self.flash(t!("editor-header-source-not-found"));
         }
+    }
+}
+
+/// 从导航应答中取出位置列表；出错、超时或类型不符时视为没有结果。
+fn locations_of(
+    result: Result<winc_lsp::Response, winc_lsp::RequestError>,
+) -> Vec<winc_lsp::Location> {
+    use winc_lsp::{InteractiveResponse, Response};
+
+    match result {
+        Ok(
+            Response::Definition(locations)
+            | Response::Navigation(locations)
+            | Response::References(locations)
+            | Response::Interactive(InteractiveResponse::Locations(locations)),
+        ) => locations,
+        _ => Vec::new(),
+    }
+}
+
+/// 位置编码的稳定编号，供无法换算时的去重键使用。
+fn encoding_tag(encoding: winc_lsp::PositionEncoding) -> u8 {
+    match encoding {
+        winc_lsp::PositionEncoding::Utf32 => 0,
+        winc_lsp::PositionEncoding::Utf16 => 1,
+        winc_lsp::PositionEncoding::Utf8 => 2,
     }
 }
 

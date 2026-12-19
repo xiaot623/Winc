@@ -1,7 +1,7 @@
 //! 文档请求的路由、排队、取消和版本校验。
 //!
-//! 文档可以同时使用多个服务器。补全与代码操作交给每个支持的服务器，全部应答后合并；其余请求
-//! 按顺序交给第一个支持的服务器，悬停、签名、导航和符号在结果为空或出错时改问下一个。
+//! 文档可以同时使用多个服务器。补全、代码操作、悬停与导航交给每个支持的服务器，全部应答后合并；
+//! 其余请求按顺序交给第一个支持的服务器，签名帮助和文档符号在结果为空或出错时改问下一个。
 
 use std::time::Duration;
 
@@ -163,12 +163,13 @@ impl Feature {
     /// 返回未指定服务器时请求的分派方式。
     fn mode(&self) -> Mode {
         match self {
-            Self::Completion | Self::Actions | Self::CardActions(_) | Self::InlayHints(_) => {
-                Mode::All
-            }
-            Self::Hover | Self::Signature | Self::Navigate { .. } | Self::Symbols => {
-                Mode::One { retry: true }
-            }
+            Self::Completion
+            | Self::Actions
+            | Self::CardActions(_)
+            | Self::InlayHints(_)
+            | Self::Hover
+            | Self::Navigate { .. } => Mode::All,
+            Self::Signature | Self::Symbols => Mode::One { retry: true },
             _ => Mode::One { retry: false },
         }
     }
@@ -188,6 +189,28 @@ enum Mode {
 
 /// 按服务器的能力构造请求；服务器不支持时返回 `None`。
 type Make = Rc<dyn Fn(&Document, &Capabilities) -> Option<Request>>;
+
+/// 一次发送的重试次数，以及是否替换同类请求、是否计入已有合并组。
+#[derive(Clone, Copy)]
+struct SendOpts {
+    /// 这是同一个请求第几次发出，首次为 0。
+    attempt: u8,
+    /// 是否取消同类仍未结束的查询。
+    replace: bool,
+    /// 已有合并组；单独重发组内请求时保留该组。
+    keep_group: Option<u64>,
+}
+
+impl SendOpts {
+    /// 首次发出并替换同类查询。
+    fn fresh() -> Self {
+        Self {
+            attempt: 0,
+            replace: true,
+            keep_group: None,
+        }
+    }
+}
 
 /// 一份应答及发出请求的服务器。
 pub(super) struct Part {
@@ -389,7 +412,34 @@ impl App {
     ) -> bool {
         let keys = self.lsp.keys(id).cloned().collect();
         let mode = feature.mode();
-        self.send_lsp(id, keys, mode, feature, Rc::new(make), 0)
+        self.send_lsp(id, keys, mode, feature, Rc::new(make), SendOpts::fresh())
+    }
+
+    /// 向所列服务器分别发送父类型查询的第二步，全部应答后合并位置。
+    ///
+    /// 各服务器的准备结果含有各自的私有字段，必须回传给给出它的那个服务器。
+    pub(super) fn request_lsp_supertypes(
+        &mut self,
+        id: DocumentId,
+        goal: super::navigation::Goal,
+        name: String,
+        items: Vec<(ServerKey, winc_lsp::TypeHierarchyItem)>,
+    ) -> bool {
+        let feature = Feature::Navigate { goal, name };
+        let entries = items
+            .into_iter()
+            .map(|(key, item)| {
+                let make: Make = Rc::new(move |_, caps| {
+                    caps.interactive.type_hierarchy.then(|| {
+                        Request::Interactive(winc_lsp::InteractiveRequest::TypeHierarchySupertypes(
+                            item.clone(),
+                        ))
+                    })
+                });
+                (key, make)
+            })
+            .collect();
+        self.send_lsp_entries(id, entries, Mode::All, feature, SendOpts::fresh())
     }
 
     /// 只向服务器 `key` 发出文档 `id` 的请求，例如补充该服务器给出的候选或操作。
@@ -401,7 +451,14 @@ impl App {
         make: impl Fn(&Document, &Capabilities) -> Option<Request> + 'static,
     ) -> bool {
         let mode = Mode::One { retry: false };
-        self.send_lsp(id, vec![key], mode, feature, Rc::new(make), 0)
+        self.send_lsp(
+            id,
+            vec![key],
+            mode,
+            feature,
+            Rc::new(make),
+            SendOpts::fresh(),
+        )
     }
 
     /// 按 `mode` 把请求交给 `keys` 中的服务器，返回是否至少发出一个。`attempt` 是这个请求第几次
@@ -416,8 +473,30 @@ impl App {
         mode: Mode,
         feature: Feature,
         make: Make,
-        attempt: u8,
+        opts: SendOpts,
     ) -> bool {
+        let entries = keys
+            .into_iter()
+            .map(|key| (key, Rc::clone(&make)))
+            .collect();
+        self.send_lsp_entries(id, entries, mode, feature, opts)
+    }
+
+    /// 按 `mode` 把各服务器自己的请求发出去。`replace` 为假时保留同类仍在途的请求，供合并组内
+    /// 单独重发；`keep_group` 为已有合并组时，新请求计入该组且不另建组。
+    fn send_lsp_entries(
+        &mut self,
+        id: DocumentId,
+        entries: Vec<(ServerKey, Make)>,
+        mode: Mode,
+        feature: Feature,
+        opts: SendOpts,
+    ) -> bool {
+        let SendOpts {
+            attempt,
+            replace,
+            keep_group,
+        } = opts;
         let owner = self.lsp_owner();
         let hub = self.lsp_hub();
         let mut hub = hub.borrow_mut();
@@ -428,7 +507,7 @@ impl App {
             return false;
         };
         let lane = feature.lane();
-        if let Some(lane) = lane {
+        if replace && let Some(lane) = lane {
             for (key, session) in &mut self.lsp.sessions {
                 if let Some(old) = session.requests.remove(&lane) {
                     hub.cancel(key, old.id);
@@ -438,8 +517,9 @@ impl App {
                 }
             }
         }
+        let keys: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
         let mut sent = Vec::new();
-        for (index, key) in keys.iter().enumerate() {
+        for (index, (key, make)) in entries.iter().enumerate() {
             let Some(caps) = (hub.get(key))
                 .filter(|s| !s.stopping)
                 .and_then(|s| s.caps.clone())
@@ -465,27 +545,34 @@ impl App {
             let Some(request) = hub.request(key, owner, uri, doc.revision, request) else {
                 continue;
             };
-            sent.push((index, request, caps.encoding));
+            sent.push((index, request, caps.encoding, Rc::clone(make)));
             if mode != Mode::All {
                 break;
             }
         }
-        let group = (sent.len() > 1).then(|| {
-            self.lsp.last_group += 1;
-            let order = sent
-                .iter()
-                .map(|(index, ..)| keys[*index].clone())
-                .collect();
-            let group = Group {
-                waiting: sent.len(),
-                parts: Vec::new(),
-                order,
-            };
-            self.lsp.groups.insert(self.lsp.last_group, group);
-            self.lsp.last_group
-        });
+        let group = if let Some(group) = keep_group {
+            self.lsp.groups.contains_key(&group).then_some(group)
+        } else {
+            (sent.len() > 1).then(|| {
+                self.lsp.last_group += 1;
+                let order = sent
+                    .iter()
+                    .map(|(index, ..)| keys[*index].clone())
+                    .collect();
+                let group = Group {
+                    waiting: sent.len(),
+                    parts: Vec::new(),
+                    order,
+                };
+                self.lsp.groups.insert(self.lsp.last_group, group);
+                self.lsp.last_group
+            })
+        };
+        if keep_group.is_some() && group.is_none() {
+            return false;
+        }
         let found = !sent.is_empty();
-        for (index, request, encoding) in sent {
+        for (index, request, encoding, make) in sent {
             let retry = (mode == Mode::One { retry: true })
                 .then(|| (keys[index + 1..].to_vec(), Rc::clone(&make)))
                 .filter(|(rest, _)| !rest.is_empty());
@@ -498,7 +585,7 @@ impl App {
                 feature: feature.clone(),
                 group,
                 retry,
-                make: Rc::clone(&make),
+                make,
                 attempt,
             };
             if let Some(session) = self.lsp.sessions.get_mut(&keys[index]) {
@@ -520,6 +607,9 @@ impl App {
         result: Result<Response, RequestError>,
     ) {
         if let Some(id) = pending.group {
+            if self.resend_group_content_modified(&key, &pending, &result) {
+                return;
+            }
             let Some(group) = self.lsp.groups.get_mut(&id) else {
                 return;
             };
@@ -550,7 +640,14 @@ impl App {
         {
             let mode = Mode::One { retry: true };
             let feature = pending.feature.clone();
-            if self.send_lsp(pending.doc, rest.clone(), mode, feature, Rc::clone(make), 0) {
+            if self.send_lsp(
+                pending.doc,
+                rest.clone(),
+                mode,
+                feature,
+                Rc::clone(make),
+                SendOpts::fresh(),
+            ) {
                 return;
             }
         }
@@ -596,7 +693,55 @@ impl App {
         };
         let feature = pending.feature.clone();
         let make = Rc::clone(&pending.make);
-        self.send_lsp(pending.doc, keys, mode, feature, make, pending.attempt + 1)
+        self.send_lsp(
+            pending.doc,
+            keys,
+            mode,
+            feature,
+            make,
+            SendOpts {
+                attempt: pending.attempt + 1,
+                replace: true,
+                keep_group: None,
+            },
+        )
+    }
+
+    /// 合并组中某个服务器以 `ContentModified` 拒绝时，只向它重发，组内其余请求继续等待。
+    fn resend_group_content_modified(
+        &mut self,
+        key: &ServerKey,
+        pending: &Pending,
+        result: &Result<Response, RequestError>,
+    ) -> bool {
+        let Some(group) = pending.group else {
+            return false;
+        };
+        let Err(RequestError::Server(error)) = result else {
+            return false;
+        };
+        let unchanged = (self.editor.document(pending.doc)).is_some_and(|doc| {
+            (doc.revision, doc.selection) == (pending.revision, pending.selection)
+        });
+        if error.code != winc_lsp::CONTENT_MODIFIED
+            || pending.attempt >= CONTENT_RETRIES
+            || !pending.feature.retries_content_modified()
+            || !unchanged
+        {
+            return false;
+        }
+        self.send_lsp(
+            pending.doc,
+            vec![key.clone()],
+            Mode::One { retry: false },
+            pending.feature.clone(),
+            Rc::clone(&pending.make),
+            SendOpts {
+                attempt: pending.attempt + 1,
+                replace: false,
+                keep_group: Some(group),
+            },
+        )
     }
 
     /// 处理合并组的全部应答：`parts` 按服务器在文档中的顺序排列，`pending` 是最后一份的请求。
@@ -608,6 +753,25 @@ impl App {
         if let Feature::CardActions(at) = pending.feature {
             let key = (pending.doc, pending.revision, at);
             self.lsp_card_actions_result(key, code_actions(parts));
+            return;
+        }
+        if let Feature::Navigate { goal, name } = pending.feature.clone() {
+            let in_diff = self.diff_navigation_doc();
+            let from_diff = in_diff.is_some();
+            if !in_diff.or_else(|| self.editor.active()).is_some_and(|doc| {
+                doc.id == pending.doc
+                    && doc.revision == pending.revision
+                    && doc.selection == pending.selection
+            }) {
+                return;
+            }
+            if from_diff {
+                self.in_active_diff(|app| {
+                    app.in_diff_navigation(|app| app.lsp_navigation_parts(goal, name, parts))
+                });
+            } else {
+                self.lsp_navigation_parts(goal, name, parts);
+            }
             return;
         }
         if !self.editor.active().is_some_and(|doc| {
@@ -629,6 +793,7 @@ impl App {
                 self.lsp_completion_result(lists);
             }
             Feature::Actions => self.lsp_actions_result(code_actions(parts)),
+            Feature::Hover => self.lsp_hover_parts(parts),
             _ => {}
         }
     }

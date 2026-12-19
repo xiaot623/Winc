@@ -10,6 +10,7 @@ use super::*;
 
 mod diagnostics;
 mod interactive;
+mod merge;
 mod remote;
 mod rename;
 mod snippet;
@@ -446,7 +447,7 @@ fn external_definition_app(name: &str) -> (App, PathBuf, PathBuf, PathBuf, PathB
     let commands = app.config.lsp_commands.get_mut("rust").unwrap();
     let other = (commands[0].line).replace(trace.to_str().unwrap(), other_trace.to_str().unwrap());
     commands[0].line.push_str(&format!(" \"{uri}\""));
-    commands.push(other.into());
+    commands.push(format!("{other} \"{uri}\"").into());
     app.config.lsp_auto_start = Some(true);
     next_run(&mut app);
     let source_id = app.editor.active().unwrap().id;
@@ -636,7 +637,7 @@ fn starting_a_second_server_keeps_the_borrowed_server_while_awaiting_approval() 
         )
         .replace(trace.to_str().unwrap(), other_trace.to_str().unwrap());
     commands[0].line.push_str(&format!(" \"{uri}\""));
-    commands.push(alt.into());
+    commands.push(format!("{alt} \"{uri}\"").into());
     let options = winc_config::project_config_path(&target);
     std::fs::create_dir_all(options.parent().unwrap()).unwrap();
     std::fs::write(
@@ -710,6 +711,7 @@ fn confirming_a_navigation_targets_project_options_starts_its_server() {
     assert!(app.editor.document(id).unwrap().lsp_attached());
     assert!(opened_on(&trace, &source, &path));
     let uri = winc_lsp::file_uri(&path).unwrap();
+    let source_trace = trace.to_str().unwrap();
     let notice = app
         .notices
         .cards()
@@ -718,6 +720,7 @@ fn confirming_a_navigation_targets_project_options_starts_its_server() {
             notice.live()
                 && matches!(&notice.action, Some(NoticeAction::EnableLsp(key))
                     if key.root == target && key.project.is_some()
+                        && key.args.iter().any(|arg| arg.to_str() == Some(source_trace))
                         && key.args.last().and_then(|arg| arg.to_str()) == Some(uri.as_str()))
         })
         .unwrap()

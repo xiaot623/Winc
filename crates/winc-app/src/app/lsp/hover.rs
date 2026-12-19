@@ -7,7 +7,7 @@ use winc_core::{Lines, Selection};
 use winc_lsp::{Hover, Markup, MarkupKind, PositionEncoding, Request};
 use winc_preview::markdown::{Block, IMAGE_MARK, Inline};
 
-use super::features::{Feature, Lane};
+use super::features::{Feature, Lane, Part};
 use super::tip::{TextMap, TipCard};
 use super::*;
 
@@ -377,6 +377,58 @@ impl App {
         if !self.lsp.hover.lines.is_empty() {
             self.request_redraw();
         }
+    }
+
+    /// 按服务器顺序合并各份非空悬停说明，写入同一张卡片。内容完全相同的结果只保留第一次。
+    pub(super) fn lsp_hover_parts(&mut self, parts: Vec<Part>) {
+        if !self.lsp.hover.anchor.is_some_and(|anchor| {
+            anchor
+                .word
+                .is_none_or(|word| self.on_word(self.hover_point(), word))
+        }) {
+            return;
+        }
+        let Some(anchor) = self.lsp.hover.anchor else {
+            return;
+        };
+        let mut lines = Vec::new();
+        let mut seen = Vec::new();
+        let mut wake = 0;
+        let mut display = anchor.at;
+        for part in parts {
+            let Ok(winc_lsp::Response::Hover(Some(hover))) = part.result else {
+                continue;
+            };
+            if hover.contents.is_empty() || seen.iter().any(|item| item == &hover.contents) {
+                continue;
+            }
+            let rendered = markup_lines(&hover.contents);
+            if rendered.is_empty() {
+                continue;
+            }
+            if lines.is_empty() {
+                wake = part.wake;
+                display = hover
+                    .range
+                    .and_then(|range| {
+                        let rope = self.editor.active()?.text().rope()?;
+                        part.encoding.offset(rope, range.start)
+                    })
+                    .unwrap_or(anchor.at);
+            } else {
+                lines.push(HoverLine::rule());
+            }
+            seen.push(hover.contents);
+            lines.extend(rendered);
+        }
+        if lines.is_empty() {
+            return;
+        }
+        self.lsp.hover.wake = wake;
+        self.lsp.hover.cached = Some((anchor.doc, anchor.revision, anchor.at, display));
+        self.lsp.hover.inlay = false;
+        self.lsp.hover.lines = lines;
+        self.request_redraw();
     }
 
     /// 在字符位置 `at` 处的内联提示上显示其说明 `tooltip`，使用与名字的说明相同的卡片；鼠标离开
